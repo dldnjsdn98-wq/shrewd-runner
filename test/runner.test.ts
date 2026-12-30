@@ -7,14 +7,20 @@ import type { Device, Point } from '../src/device.ts';
 import { parseTable } from '../src/event-table.ts';
 import { ISLAND } from '../src/island.ts';
 import { LIST_BACK } from '../src/race.ts';
-import type { EventScreen, MainScreen, MenuScreen, Reader, Screen } from '../src/reader.ts';
+import type { DeckRead, EventScreen, MainScreen, MenuScreen, Reader, Screen } from '../src/reader.ts';
 import type { Recipe } from '../src/recipes.ts';
 import { fileRunLog, parseLog } from '../src/run-log.ts';
-import { runLoop } from '../src/runner.ts';
-import { loadUmaData } from '../src/uma-data.ts';
+import { runLoop, type RunnerDeps } from '../src/runner.ts';
+import { followDeck, type Deck } from '../src/deck.ts';
+import { cards, loadUmaData } from '../src/uma-data.ts';
 
 const TABLE = parseTable('기본 번호: 1\n| 2 | ★ | 포기할 수 없는 건! | 육성마 | |\n| 2 | | 댄스 레슨 | 육성마 | |');
 const DATA = loadUmaData('110901', []);
+const DECK: Deck = { trainee: '110901', supports: ['', '', '', '', '', ''] };
+const nameLines = (id: string) => {
+  const c = cards().find((x) => x.id === id)!;
+  return [{ text: c.title!, at: [0.6, 0.12] as Point }, { text: c.name, at: [0.6, 0.15] as Point }];
+};
 const REST: Point = [0.1, 0.1];
 const TRAINING: Point = [0.2, 0.1];
 const RACE: Point = [0.3, 0.1];
@@ -35,18 +41,22 @@ interface Plan {
   /** 수완가 이벤트가 뜨는 턴. 없으면 안 뜬다 */
   event?: number;
   got?: boolean;
+  /** 처음부터 수완가가 있음 */
+  owned?: boolean;
   /** 이벤트에서만 '수완가'가 보임 */
   onlyHeard?: boolean;
 }
 
 /** 게임 흉내: 턴이 흐르고, 누른 자리에 따라 화면이 바뀐다 */
-function game(plans: Plan[], o: { fail?: number; energy?: () => number; startTurn?: number; blank?: boolean; spill?: boolean; friendly?: (turn: number) => { friends: number; extras: number } } = {}) {
+function game(plans: Plan[], o: { fail?: number; energy?: () => number; startTurn?: number; blank?: boolean; spill?: boolean; friendly?: (turn: number) => { friends: number; extras: number }; trainee?: string } = {}) {
   let no = 0;
   let turn = o.startTurn ?? 1;
   let screen: 'main' | 'menu' | 'choice' | 'result' | 'quit' | 'start' | 'race' | 'detail' = 'main';
   let selected = 0;
   let tab = false;
-  let owned = false;
+  /** 능력 상세를 연 횟수. 첫 번째는 켜고 확인하는 것이다 */
+  let opened = 0;
+  let owned = !!plans[0]?.owned;
   let time = 0;
   const done: string[] = [];
   const friendly = o.friendly ?? (() => ({ friends: 2, extras: 0 }));
@@ -108,7 +118,7 @@ function game(plans: Plan[], o: { fail?: number; energy?: () => number; startTur
         else if (same(p, TRAINING)) [screen, selected] = ['menu', 0];
         else if (same(p, RACE)) screen = 'race';
         else if (same(p, MENU)) screen = 'quit';
-        else if (same(p, DETAIL)) [screen, tab] = ['detail', false];
+        else if (same(p, DETAIL)) [screen, tab, opened] = ['detail', false, opened + 1];
       } else if (screen === 'menu') {
         const i = BUTTONS.findIndex((b) => same(b, p));
         if (same(p, BACK)) screen = 'main';
@@ -147,13 +157,11 @@ function game(plans: Plan[], o: { fail?: number; energy?: () => number; startTur
   const reader: Reader = {
     read: async () => read(),
     deck: async () => null,
-    text: async () =>
-      o.blank
-        ? []
-        : [
-            { text: '컨디션', at: CONDITION },
-            ...(tab && owned ? [{ text: '수완가', at: [0.5, 0.5] as Point }] : []),
-          ],
+    text: async (_px, _scale, part) =>
+      part?.[0] === 0
+        ? nameLines(o.trainee ?? DECK.trainee)
+        : [{ text: '컨디션', at: CONDITION }],
+    conditions: async () => (!tab || (o.blank && opened > 1) ? null : owned ? ['행운 체질', '수완가'] : ['행운 체질']),
     dispose: async () => undefined,
   };
   const recipe = (name: string, when: Recipe['when'], on: string): Recipe => ({
@@ -188,13 +196,16 @@ const CONFIG: Config = {
   maxFailRate: 10,
   notifyUrl: null,
 };
-function play(g: ReturnType<typeof game>, over: Partial<Config> = {}, dir = tmp(), none: boolean | null = true) {
+function play(g: ReturnType<typeof game>, over: Partial<Config> = {}, dir = tmp(), none: boolean | null = true, deps: Partial<RunnerDeps> = {}) {
   const runLog = fileRunLog(dir);
   const out = runLoop({
     ...g,
     config: { ...CONFIG, ...over },
-    table: TABLE,
-    data: DATA,
+    deck: DECK,
+    deckSeen: null,
+    cards: cards(),
+    load: () => ({ table: TABLE, data: DATA }),
+    ...deps,
     learn: () => undefined,
     confirm: async () => {
       g.done.push('확인');
@@ -205,6 +216,11 @@ function play(g: ReturnType<typeof game>, over: Partial<Config> = {}, dir = tmp(
   });
   return out.then((o) => ({ ...o, rows: rows(dir), dir }));
 }
+/** 켜고 능력 상세를 확인하는 두 번(상세, 컨디션)을 뺀 나머지 */
+const afterCheck = (taps: Point[]) => {
+  expect(taps.slice(0, 2)).toEqual([DETAIL, CONDITION]);
+  return taps.slice(2);
+};
 const tmp = () => fs.mkdtempSync(path.join(os.tmpdir(), 'shrewd-test-'));
 const rows = (dir: string) => {
   const f = path.join(dir, '회차기록.md');
@@ -395,27 +411,16 @@ describe('회차', () => {
     expect(new Set(g.done.filter((x) => x.startsWith('훈련')))).toEqual(new Set(['훈련3']));
   });
 
-  it('상세에서 목록을 연 뒤에는 아래쪽만 읽고, 거기서 못 알아보면 전체를 읽는다', async () => {
-    for (const known of [true, false]) {
-      const g = game([{ event: 8 }]);
-      const { text } = g.reader;
-      const rows: (readonly [number, number] | undefined)[] = [];
-      g.reader.text = async (px, scale, part) => {
-        rows.push(part);
-        if (part) return known ? [{ text: '성장률', at: [0.1, 0.42] }] : [];
-        return [
-          { text: '성장률', at: [0.1, 0.42] },
-          { text: '스 킬', at: [1 - CONDITION[0], 0.5] },
-          ...(await text(px, scale)).filter((l) => l.text !== '컨디션'),
-        ];
-      };
-      const r = await play(g, { maxRuns: 1 });
-      expect(r.rows[0]!.result).toBe('이벤트 등장, 획득 실패');
-      expect(rows[0]).toBeUndefined();
-      expect(rows[1]).toEqual([0.405, 0.88]);
-      expect(rows.slice(2).every((x) => !!x === known)).toBe(true);
-      expect(rows).toHaveLength(known ? 4 : 5);
-    }
+  it.each([
+    ['수완가를 많이 잘못 읽은 것 같음', ['행운 체질', '수윈카']],
+    ['이름 하나를 못 읽음', null],
+  ] as const)('컨디션 이름이 확실하지 않으면 없다고 하지 않는다: %s', async (_, names) => {
+    const g = game([{ event: 8, got: true }]);
+    const { conditions } = g.reader;
+    g.reader.conditions = async (...a) => (g.done.includes('선택2') ? names && [...names] : conditions(...a));
+    const r = await play(g);
+    expect([r.kind, r.rows[0]!.result]).toEqual(['check', '확인 필요']);
+    expect(g.done).not.toContain('포기');
   });
 
   it('켤 때 회차 수와 알람 시계 개수를 고른다', async () => {
@@ -453,6 +458,112 @@ describe('회차', () => {
     const r = await play(g);
     expect(r.kind).toBe('got');
     expect(g.done[0]).toBe('시작');
+  });
+});
+
+describe('켜고 확인하기', () => {
+  const STEEL = '109701';
+  const deckRead = (trainee: string, supports: string[] = []): DeckRead => ({
+    trainee: { id: trainee, sure: true },
+    supports: supports.map((id) => ({ id, sure: true })),
+  });
+
+  it('수완가를 얻고 멈춘 육성에서 다시 켜면 키우지 않고 알린다. 회차는 늘지 않는다', async () => {
+    const g = game([{ event: 8, got: true }]);
+    const first = await play(g);
+    const before = g.done.length;
+    g.show('main');
+    const again = await play(g, {}, first.dir);
+    expect(again).toMatchObject({ kind: 'got', message: expect.stringContaining('이미 수완가가 있는') });
+    expect(g.done).toHaveLength(before);
+    expect(again.rows).toEqual(first.rows);
+  });
+
+  it('멈춘 회차에서 사람이 수완가를 얻었으면 그 회차에 획득으로 적는다', async () => {
+    const dir = tmp();
+    fileRunLog(dir).save({ startedAt: '2026-12-30T00:00:00.000Z', ms: 0, turn: 5, shown: false, unsure: false, trainee: DECK.trainee });
+    const r = await play(game([{ owned: true }], { startTurn: 7 }), {}, dir);
+    expect(r.kind).toBe('got');
+    expect(r.rows.map((x) => x.result)).toEqual(['이벤트 등장, 획득']);
+  });
+
+  it('획득 실패로 적은 육성에 수완가가 있으면 포기하지 않는다', async () => {
+    const g = game([{ owned: true }], { startTurn: 8 });
+    const dir = tmp();
+    const log = fileRunLog(dir);
+    log.finish({ startedAt: '2026-12-30T00:00:00.000Z', ms: 0, turn: 8, shown: true, unsure: false }, 'missed');
+    const r = await play(g, {}, dir);
+    expect(r).toMatchObject({ kind: 'got', message: expect.stringContaining('고쳐 주세요') });
+    expect(g.done).not.toContain('포기');
+  });
+
+  it('육성마가 편성과 다르면 그 육성마의 표로 바꾼다', async () => {
+    const g = game([{ event: 8, got: true }], { trainee: STEEL });
+    const loads: string[] = [];
+    const load = (d: Deck) => (loads.push(d.trainee), { table: TABLE, data: DATA });
+    const r = await play(g, {}, tmp(), true, { load });
+    expect(r.kind).toBe('got');
+    expect(loads).toEqual([DECK.trainee, STEEL]);
+  });
+
+  it('다른 육성마의 끝난 회차와 턴이 같아도 포기하지 않는다', async () => {
+    const dir = tmp();
+    fileRunLog(dir).finish({ startedAt: '2026-12-30T00:00:00.000Z', ms: 0, turn: 8, shown: true, unsure: false, trainee: DECK.trainee }, 'missed');
+    const g = game([{ event: 10, got: true }], { startTurn: 8, trainee: STEEL });
+    const r = await play(g, {}, dir);
+    expect(r.kind).toBe('got');
+    expect(g.done).not.toContain('포기');
+  });
+
+  it('바뀐 육성마에 수완가 이벤트가 없으면 아무것도 하지 않고 멈춘다', async () => {
+    const g = game([{}], { trainee: STEEL });
+    const load = (d: Deck) => (d.trainee === STEEL ? null : { table: TABLE, data: DATA });
+    const r = await play(g, {}, tmp(), true, { load });
+    expect(r).toMatchObject({ kind: 'stopped', message: expect.stringContaining('스틸 인 러브') });
+    expect(g.done).toEqual([]);
+  });
+
+  it.each([[true, 'got'], [false, 'stopped'], [null, 'stopped']] as const)('이름을 못 읽으면 물어본다: %s', async (yes, kind) => {
+    const g = game([{ event: 3, got: true }]);
+    const { text } = g.reader;
+    g.reader.text = async (px, scale, part) => (part?.[0] === 0 ? [] : text(px, scale, part));
+    expect((await play(g, {}, tmp(), yes)).kind).toBe(kind);
+  });
+
+  it('최종 확인에서 바뀐 편성을 따라가고, 수완가 이벤트가 없으면 TP를 쓰기 전에 멈춘다', async () => {
+    for (const none of [false, true]) {
+      const g = game([{}, { event: 3, got: true }], { trainee: STEEL });
+      g.show('start');
+      g.reader.deck = async () => deckRead(STEEL, ['30194', '', '', '', '', '']);
+      const loads: Deck[] = [];
+      const load = (d: Deck) => {
+        loads.push(d);
+        return none && d.trainee === STEEL ? null : { table: TABLE, data: DATA };
+      };
+      const r = await play(g, {}, tmp(), true, { load });
+      expect(r.kind).toBe(none ? 'stopped' : 'got');
+      expect(g.done.includes('시작')).toBe(!none);
+      expect(loads.at(-1)).toEqual({ trainee: STEEL, supports: ['30194', '', '', '', '', ''] });
+    }
+  });
+
+  it('그림으로 확실하지 않은 육성마는 이름을 처음 한 번만 확인한다', async () => {
+    const g = game([{}, {}, {}, { event: 3, got: true }]);
+    g.show('start');
+    g.reader.deck = async () => ({ trainee: { id: DECK.trainee, sure: false }, supports: [] });
+    const { text } = g.reader;
+    let names = 0;
+    g.reader.text = async (px, scale, part) => (part?.[0] === 0 && names++, text(px, scale, part));
+    expect((await play(g)).kind).toBe('got');
+    expect(names).toBe(1);
+  });
+
+  it('사람이 고친 편성은 화면을 다시 읽어도 그대로 둔다', async () => {
+    const read = deckRead(STEEL, ['1', '2', '3', '4', '5', '6']);
+    const mine: Deck = { trainee: DECK.trainee, supports: ['1', '2', '9', '4', '5', ''] };
+    expect(followDeck(mine, read, read)).toBeNull();
+    const later = { ...read, supports: read.supports.map((s, i) => (i === 4 ? { id: '7', sure: true } : i ? s : { id: '8', sure: false })) };
+    expect(followDeck(mine, read, later)).toEqual({ ...mine, supports: ['1', '2', '9', '4', '7', ''] });
   });
 });
 
@@ -651,7 +762,7 @@ describe('안전장치', () => {
     expect(taps.some((p) => same(p, ISLAND))).toBe(used);
     expect(r.kind).toBe(used ? 'stopped' : 'limit');
     // 우정도를 세려고 다섯 훈련을 모두 본 뒤에 고른다
-    if (used) expect(taps.findIndex((p) => same(p, ISLAND))).toBe(5);
+    if (used) expect(afterCheck(taps).findIndex((p) => same(p, ISLAND))).toBe(5);
   });
 
   it.each([
@@ -693,7 +804,7 @@ describe('안전장치', () => {
     };
     const r = await play(g);
     expect(r.kind).toBe('stopped');
-    expect(taps.slice(0, 3)).toEqual([RACE, [0.9, 0.9], then]);
+    expect(afterCheck(taps).slice(0, 3)).toEqual([RACE, [0.9, 0.9], then]);
     expect(taps.filter((p) => same(p, then))).toHaveLength(6);
   });
 
@@ -744,8 +855,10 @@ describe('안전장치', () => {
           },
         },
         config: { ...CONFIG, practice: true },
-        table: TABLE,
-        data: DATA,
+        deck: DECK,
+        deckSeen: null,
+        cards: cards(),
+        load: () => ({ table: TABLE, data: DATA }),
         learn: () => undefined,
         confirm: async () => null,
         runLog: fileRunLog(dir),

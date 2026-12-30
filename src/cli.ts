@@ -6,7 +6,7 @@ import { chooseLimits, loadConfig } from './config.ts';
 import { givesShrewd } from './choices.ts';
 import { label, resolveDeck, search, type Deck } from './deck.ts';
 import { adbDevice } from './device.ts';
-import { addRow, parseTable, writeTable } from './event-table.ts';
+import { addRow, parseTable, writeTable, type EventTable } from './event-table.ts';
 import { notifyPc } from './notify.ts';
 import { loadIsland } from './island.ts';
 import { raceFits } from './race.ts';
@@ -119,16 +119,22 @@ async function run() {
   let title = '수완가 노리기';
   let message: string;
   try {
+    const deckSeen = await reader.deck(await device.capture());
     const deck = await resolveDeck(
       { cards: cards(), supports: supports(), ask, log: console.log },
-      await reader.deck(await device.capture()),
+      deckSeen,
       savedDeck(),
     );
-    fs.writeFileSync(DECK, JSON.stringify(deck, null, 2));
-    const data = dataOf(deck);
-    const table = eventTable(deck, data);
-    if (!table.rows.some((r) => r.shrewd))
-      throw new Error('이 육성마는 수완가 이벤트가 없어요. 다른 육성마로 켜 주세요');
+    let learned: { file: string; table: EventTable } | null = null;
+    const load = (next: Deck) => {
+      const data = dataOf(next);
+      const table = eventTable(next, data);
+      if (!table.rows.some((r) => r.shrewd)) return null;
+      fs.writeFileSync(DECK, JSON.stringify(next, null, 2));
+      learned = { file: tableFile(next.trainee), table };
+      return { table, data };
+    };
+    if (!load(deck)) throw new Error('이 육성마는 수완가 이벤트가 없어요. 다른 육성마로 켜 주세요');
     const limits = ask && !config.practice ? await chooseLimits(ask, config) : config;
     log(config.practice ? '연습: 게임을 누르지 않아요' : `시작해요(최대 ${limits.maxRuns}회차, 알람 시계는 회차마다 ${limits.maxClocks}개까지). 멈추려면 Ctrl+C`);
     const out = await runLoop(
@@ -139,18 +145,21 @@ async function run() {
         recipes: await loadRecipes(SCREENS),
         island: await loadIsland(SCREENS),
         raceFits,
-        table,
-        data,
+        deck,
+        deckSeen,
+        cards: cards(),
+        load,
         learn(row) {
+          if (!learned) return;
+          const { file, table } = learned;
           table.rows.push(row);
-          const file = tableFile(deck.trainee);
           fs.writeFileSync(file, addRow(fs.readFileSync(file, 'utf8'), row));
         },
         async confirm(question) {
           if (!ask) return null;
           await tell('확인이 필요해요', question);
           for (;;) {
-            const a = (await ask(`${question} 없으면 y, 있으면 n: `)).trim().toLowerCase();
+            const a = (await ask(`${question}: `)).trim().toLowerCase();
             if (a === 'y' || a === 'n') return a === 'y';
           }
         },

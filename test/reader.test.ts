@@ -5,7 +5,7 @@ import path from 'node:path';
 import { afterAll, describe, expect, it } from 'vitest';
 import { bestChoice, givesShrewd } from '../src/choices.ts';
 import { chooseEvent, chooseTraining, saysShrewd, shrewdEvent, toBond } from '../src/decide.ts';
-import { resolveDeck } from '../src/deck.ts';
+import { resolveDeck, whoIs } from '../src/deck.ts';
 import { decode } from '../src/device.ts';
 import { addRow, lookup, parseTable, writeTable } from '../src/event-table.ts';
 import { createReader, type EventScreen, type MenuScreen } from '../src/reader.ts';
@@ -226,12 +226,62 @@ it('창의 글자를 자리와 함께 읽는다', async () => {
   expect(hit.at[1]).toBeLessThan(0.4);
 });
 
-it('상세 화면의 아래쪽만 읽어도 글자와 자리가 전체를 읽을 때와 같다', async () => {
-  const shot = await decode(fs.readFileSync(path.join(import.meta.dirname, 'fixtures/상세없음.png')));
-  const [all, part] = [await reader.text(shot), await reader.text(shot, 1, [0.41, 0.88])];
-  for (const word of [/성장률/, /특별히/]) {
-    const [a, b] = [all, part].map((x) => x.find((l) => word.test(l.text)));
-    expect(b, String(word)).toBeDefined();
-    expect(Math.abs(a!.at[1] - b!.at[1])).toBeLessThan(0.01);
+const shotOf = async (f: string) => decode(fs.readFileSync(path.join(import.meta.dirname, f)));
+
+it('능력 상세의 이름으로 육성마를 가른다', async () => {
+  const [steel, rouge, summer] = ['109701', '100401', '100402'];
+  for (const [f, id] of [['../screens/상세_수완가있음.png', steel], ['fixtures/상세없음.png', rouge]] as const) {
+    const lines = await reader.text(await shotOf(f), 1, [0, 0.3]);
+    expect(whoIs(lines, cards(), id!)).toBe('same');
+    // 같은 우마무스메의 다른 의상도 다른 육성마다
+    for (const other of [steel, rouge, summer]) if (other !== id) expect(whoIs(lines, cards(), other!)).toBe(id);
   }
-}, 30_000);
+  expect(whoIs([], cards(), steel!)).toBeNull();
+});
+
+it('시작 화면은 육성마와 덱 번호가 달라도 알아보고, 서로 섞이지 않는다', async () => {
+  const start = (await loadRecipes(path.join(import.meta.dirname, '../screens'))).filter((r) => r.when === 'start');
+  const seen = async (f: string) => {
+    const shot = await shotOf(f);
+    return start.filter((r) => r.matches(shot)).map((r) => r.name);
+  };
+  expect(await seen('../screens/육성마선택.png')).toEqual(['육성마 선택: 다음']);
+  expect(await seen('fixtures/육성마선택_스틸인러브.png')).toEqual(['육성마 선택: 다음']);
+  expect(await seen('../screens/계승선택.png')).toEqual(['계승 선택: 다음']);
+  expect(await seen('fixtures/계승선택_스틸인러브.png')).toEqual(['계승 선택: 다음']);
+  expect(await seen('../screens/서포트편성.png')).toEqual(['서포트 편성: 육성 시작!']);
+  // 덱 이름이 달라도 된다: 덱 이름 줄을 지운다
+  const deck = await shotOf('../screens/서포트편성.png');
+  deck.data.fill(200, Math.round(deck.height * 0.16) * deck.width * 4, Math.round(deck.height * 0.2) * deck.width * 4);
+  expect(start.filter((r) => r.matches(deck)).map((r) => r.name)).toEqual(['서포트 편성: 육성 시작!']);
+});
+
+it('자료의 문구가 게임과 달라도 제목이 확실하면 자료의 순서로 고른다', async () => {
+  const data = loadUmaData('109701', ['30242']);
+  const event = (title: string, labels: string[]): EventScreen => ({
+    kind: 'event', band: 'support', title, dialog: '', next: [0, 0],
+    choices: labels.map((_, i) => [0.5, 0.5 + i / 10] as const),
+    readLabels: async () => labels,
+  });
+  const table = parseTable('기본 번호: 2');
+  const pick = async (title: string, labels: string[]) => (await chooseEvent(event(title, labels), table, data)).index;
+  const title = '아몬드 아이는 피하지 않아';
+  expect(await pick(title, ['전혀 다른 문구예요', '이것도 다른 문구예요'])).toBe(0);
+  // 수가 다르거나, 문구가 다른 자리에 있거나, 제목이 흐리면 기본 번호
+  expect(await pick(title, ['전혀 다른 문구예요', '이것도 다른 문구예요', '셋째'])).toBe(1);
+  expect(await pick(title, ['네 속도는 완벽해지려는 자세에서 온 걸까?', '전혀 다른 문구예요'])).toBe(1);
+  expect(await pick('아몬드 아이는 하지', ['전혀 다른 문구예요', '이것도 다른 문구예요'])).toBe(1);
+});
+
+it('능력 상세의 컨디션 이름을 읽고, 목록이 아니면 없다고 하지 않는다', async () => {
+  const tab = [0.287, 0.497] as const;
+  const got = await shotOf('../screens/상세_수완가있음.png');
+  for (const scale of [1.5, 2, 3]) expect(await reader.conditions(got, tab, scale)).toEqual(['행운 체질', '수완가']);
+  expect(await reader.conditions(await shotOf('fixtures/상세없음.png'), tab)).toEqual([]);
+  for (const f of ['fixtures/시기테두리.png', '../screens/육성메뉴.png'])
+    expect(await reader.conditions(await shotOf(f), tab), f).toBeNull();
+  // 목록이 아래로 더 이어지면 모른다: 칸 하나를 목록 끝에 옮겨 붙인다
+  const row = got.width * 4;
+  got.data.copyWithin(945 * row, 730 * row, 800 * row);
+  expect(await reader.conditions(got, tab)).toBeNull();
+});

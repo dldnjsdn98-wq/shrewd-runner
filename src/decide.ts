@@ -101,12 +101,36 @@ function fromData(title: string, labels: string[], events: EventIndex): number |
     if (event?.owner.kind !== 'support') continue;
     const at = choiceOnScreen(
       event,
-      { choices: labels, sure: score >= 0.9 },
+      { choices: labels, sure: score >= SURE_TITLE },
       bestChoice(event.event),
     );
     if (at !== null && at < labels.length) return at;
   }
-  return null;
+  return byOrder(title, labels, events);
+}
+
+/** 거의 같은 제목 */
+const SURE_TITLE = 0.9;
+/**
+ * 자료의 선택지 문구가 게임과 다를 때: 제목이 확실하고 선택지 수가 같으면 자료의 순서를 믿는다.
+ * 제목이 같은 이벤트들이 다른 것을 권하거나, 문구 하나라도 다른 자리에 있으면 쓰지 않는다
+ */
+function byOrder(title: string, labels: string[], events: EventIndex): number | null {
+  const picks = new Set<number>();
+  for (const { id, score } of matchEventTitle(events, title)) {
+    const event = events.byId(id);
+    if (event?.owner.kind !== 'support' || score < SURE_TITLE) continue;
+    const all = event.event.choices;
+    const options = all.filter((c) => c.kind === 'choice');
+    if (options.length !== labels.length) return null;
+    const moved = labels.some((l, at) =>
+      options.some((c, i) => i !== at && similarity(textKey(c.label ?? ''), textKey(l)) >= 0.7),
+    );
+    if (moved) return null;
+    picks.add(options.indexOf(all[bestChoice(event.event)]!));
+  }
+  const [only] = picks;
+  return picks.size === 1 && only! >= 0 ? only! : null;
 }
 /** 아이콘을 글자로 잘못 읽은 앞뒤의 한두 글자를 뗀다 */
 const tidy = (s: string) => s.replace(/^[^가-힣『「(]{1,2}\s+/, '').replace(/\s+[^가-힣]{1,2}$/, '');
@@ -156,11 +180,16 @@ export async function chooseEvent(
 }
 const isSupport = (events: EventIndex, id: string) => events.byId(id)?.owner.kind === 'support';
 
-/** 글에 '수완가'가 있는지. 한 글자쯤 잘못 읽어도 알아본다 */
-export function saysShrewd(read: string): boolean {
+/** 글에서 '수완가'와 가장 비슷한 곳의 비슷한 정도(0~1) */
+function shrewdness(read: string): number {
   const text = read.replace(/[^가-힣]/g, '');
   const jamo = (s: string) => s.normalize('NFD');
+  let best = 0;
   for (let i = 0; i + SHREWD.length <= text.length; i++)
-    if (similarity(jamo(text.slice(i, i + SHREWD.length)), jamo(SHREWD)) >= 0.8) return true;
-  return false;
+    best = Math.max(best, similarity(jamo(text.slice(i, i + SHREWD.length)), jamo(SHREWD)));
+  return best;
 }
+/** 글에 '수완가'가 있는지. 한 글자쯤 잘못 읽어도 알아본다 */
+export const saysShrewd = (read: string): boolean => shrewdness(read) >= 0.8;
+/** 컨디션 이름이 '수완가'를 많이 잘못 읽은 것일 수 있는지. 그러면 없다고 하지 않는다 */
+export const maybeShrewd = (name: string): boolean => shrewdness(name) >= 0.6;

@@ -26,6 +26,8 @@ export interface CurrentRun {
   unsure: boolean;
   /** 레이스에 나간 턴. 이어서 나간 수를 센다 */
   raced?: number[];
+  /** 육성마. 이 줄이 없던 판의 기록에는 없다 */
+  trainee?: string;
   /** 컨티뉴에 쓴 알람 시계 */
   clocks?: number;
   /** 표에 적었고, 포기만 남은 회차 */

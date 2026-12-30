@@ -1,15 +1,16 @@
 /** 한 바퀴: 육성(train) → 못 얻었으면 포기(quit) → 다시 시작(start). 모르는 화면에서는 누르지 않고 멈춘다 */
 import { DEBUT_TURN } from '@uma/domain/training';
 import type { Config } from './config.ts';
-import { bondedCount, chooseEvent, chooseFriendship, chooseTraining, friendships, saysShrewd, shrewdEvent, STATS, toBond, type MenuRead } from './decide.ts';
+import { bondedCount, chooseEvent, chooseFriendship, chooseTraining, friendships, maybeShrewd, saysShrewd, shrewdEvent, STATS, toBond, type MenuRead } from './decide.ts';
+import { followDeck, label, whoIs, type Deck } from './deck.ts';
 import type { Device, Pixels, Point } from './device.ts';
 import { LEARNED, lookup, type EventTable, type TableRow } from './event-table.ts';
 import { ISLAND, type IslandReader } from './island.ts';
-import type { EventScreen, MainScreen, MenuScreen, Reader, TextLine } from './reader.ts';
+import type { DeckRead, EventScreen, MainScreen, MenuScreen, Reader, TextLine } from './reader.ts';
 import { LIST_BACK } from './race.ts';
 import type { Phase, Recipe } from './recipes.ts';
 import { RESULTS, type CurrentRun, type Result, type RunLog } from './run-log.ts';
-import type { UmaData } from './uma-data.ts';
+import type { Named, UmaData } from './uma-data.ts';
 
 export interface RunnerDeps {
   config: Config;
@@ -20,11 +21,16 @@ export interface RunnerDeps {
   island: IslandReader;
   /** 레이스 목록의 맨 위 레이스가 적성에 맞는지 */
   raceFits(px: Pixels): boolean;
-  table: EventTable;
-  data: UmaData;
+  deck: Deck;
+  /** 켤 때 최종 확인 화면에서 읽은 편성. 다른 화면에서 켰으면 null */
+  deckSeen: DeckRead | null;
+  /** 모든 육성마. 능력 상세의 이름을 견준다 */
+  cards: readonly Named[];
+  /** 편성에 맞는 이벤트 표와 자료. 화면의 편성이 다르면 다시 부른다. 수완가 이벤트가 없는 육성마면 null */
+  load(deck: Deck): { table: EventTable; data: UmaData } | null;
   /** 표에 없던 이벤트를 표에 더한다 */
   learn(row: TableRow): void;
-  /** 사람에게 예/아니요를 묻는다. 물을 수 없으면 null */
+  /** 사람에게 y/n으로 묻는다. 물을 수 없으면 null */
   confirm(question: string): Promise<boolean | null>;
   runLog: RunLog;
   log(line: string): void;
@@ -56,10 +62,12 @@ const SAME_NEXT = 40;
 /** 상세 화면의 컨디션 목록에서 '수완가'를 이만큼 이어서 못 봐야 없는 것으로 본다. 크기를 바꿔 가며 읽는다 */
 const ABSENT = 3;
 const SCALES = [1, 1.6];
+const NAME_LINE_SCALES = [2, 1.5, 3];
 /** 상세 화면에서 이만큼 읽어도 컨디션 목록을 못 찾으면 멈춘다 */
 const DETAIL_LOOKS = 10;
-/** 목록을 연 뒤에는 '상태 | 스킬' 탭의 이만큼 위(성장률)부터 목록 끝까지만 읽는다 */
-const DETAIL_ROWS = { above: 0.095, end: 0.88 };
+/** 상세 화면의 육성마 이름은 탭의 이만큼 위까지에 있다. 못 알아보면 크기를 바꿔 읽는다 */
+const NAME_ABOVE = 0.2;
+const NAME_SCALES = [1, 1.6, 2];
 /** 턴이나 체력을 이만큼 이어서 못 읽으면 멈춘다 */
 const UNREAD = 6;
 /** 섬 특훈권을 쓰는 우정 인원: 데뷔전까지 / 그 뒤 */
@@ -89,6 +97,15 @@ function conditionTab(lines: readonly TextLine[]): Point | null {
 
 export async function runLoop(d: RunnerDeps, signal?: AbortSignal): Promise<Outcome> {
   const { config: c } = d;
+  let deck = d.deck;
+  const loaded = d.load(deck);
+  if (!loaded) return { kind: 'stopped', message: '이 육성마는 수완가 이벤트가 없어요. 다른 육성마로 켜 주세요' };
+  let { table, data } = loaded;
+  let deckSeen = d.deckSeen;
+  /** 육성 중에 켰을 때 능력 상세에서 육성마가 편성과 같은지, 수완가가 벌써 있는지 한 번 본다. 연습은 누르지 않아 못 본다 */
+  let verify = !c.practice;
+  /** 최종 확인에서 편성을 견줬음. 회차마다 한 번 */
+  let compared = false;
   let phase = 'train' as Phase;
   let started = 0;
   let run = null as CurrentRun | null;
@@ -131,10 +148,10 @@ export async function runLoop(d: RunnerDeps, signal?: AbortSignal): Promise<Outc
   let waiting = false;
   /** 이벤트의 대화창에서 '수완가'를 읽음 */
   let heard = false;
-  /** 능력 상세에서 확인하는 중. tab = 컨디션을 눌렀음, top = 여기부터만 읽는다 */
-  let detail: { looks: number; absent: number; tab: boolean; top: number } | null = null;
+  /** 능력 상세에서 확인하는 중. tab = 누른 '상태' 탭의 자리, first = 켜고 처음 보는 것 */
+  let detail: { looks: number; absent: number; tab: Point | null; first: boolean; turn: number } | null = null;
   /** 확인이 끝나 상세 화면을 닫는 중 */
-  let closing: 'notShown' | 'missed' | null = null;
+  let closing: 'notShown' | 'missed' | 'verified' | null = null;
   let unknownSince: number | null = null;
   let unread = 0;
   let last = { key: '', times: 0 };
@@ -173,7 +190,26 @@ export async function runLoop(d: RunnerDeps, signal?: AbortSignal): Promise<Outc
     shown: false,
     // 중간부터 시작했으면 앞에서 이벤트가 지나갔을 수 있다
     unsure: turn > 1,
+    trainee: deck.trainee,
   });
+  /** 다른 육성마의 기록은 이 육성의 것이 아니다. 앞의 판은 육성마를 적지 않았다: 켤 때의 편성으로 본다 */
+  const mine = (r: CurrentRun) => (r.trainee ?? d.deck.trainee) === deck.trainee;
+  /** 앞에서 멈춘 회차가 지금 화면의 육성인지 */
+  const continues = (r: CurrentRun, turn: number) => mine(r) && turn >= r.turn;
+  const nameOf = (id: string) => label(d.cards.find((x) => x.id === id));
+  /** 화면의 편성으로 바꾼다 */
+  const change = (next: Deck, where: string): Outcome | null => {
+    const now = d.load(next);
+    if (!now) return stop(`${where}의 육성마(${nameOf(next.trainee)})는 수완가 이벤트가 없어요. 다른 육성마로 켜 주세요`);
+    d.log(
+      next.trainee === deck.trainee
+        ? `${where}에서 서포트가 바뀐 것을 보고 편성을 고쳤어요`
+        : `${where}의 육성마가 달라 편성을 고쳤어요: ${nameOf(next.trainee)}`,
+    );
+    ({ table, data } = now);
+    deck = next;
+    return null;
+  };
 
   /** 이 회차를 끝내고 다시 육성한다 */
   const retry = (result: 'notShown' | 'missed'): Outcome | null => {
@@ -196,6 +232,15 @@ export async function runLoop(d: RunnerDeps, signal?: AbortSignal): Promise<Outc
       await d.sleep(LOOK_AGAIN);
       return null;
     }
+    if (closing === 'verified') {
+      closing = null;
+      verify = false;
+    }
+    if (verify) {
+      detail ??= { looks: 0, absent: 0, tab: null, first: true, turn: s.turn };
+      return tap(s.buttons.detail, 'detail', '능력 상세에서 육성마와 수완가 확인');
+    }
+    if (ended && !mine(ended)) ended = null;
     if (ended) {
       // 턴이 다르면 사람이 그사이 새로 시작한 육성이다
       const same = s.turn === ended.turn;
@@ -213,7 +258,7 @@ export async function runLoop(d: RunnerDeps, signal?: AbortSignal): Promise<Outc
     friendTaps = 0;
     aimed = null;
     if (!run) {
-      const resumed = saved && s.turn >= saved.turn;
+      const resumed = saved && continues(saved, s.turn);
       if (!resumed && s.turn > c.lastTurn)
         return stop('기한이 지난 육성이에요. 새로 시작한 육성에서 켜 주세요');
       if (saved && !resumed) {
@@ -223,6 +268,7 @@ export async function runLoop(d: RunnerDeps, signal?: AbortSignal): Promise<Outc
       run = resumed ? saved! : begin(s.turn);
       if (clocks) run.clocks = clocks;
       saved = null;
+      compared = false;
       bonded = 0;
       started++;
       run.shown ||= waiting;
@@ -250,7 +296,7 @@ export async function runLoop(d: RunnerDeps, signal?: AbortSignal): Promise<Outc
     if (over && !waiting && !run.unsure) return retry('notShown');
     // 이벤트가 지나갔거나, 놓쳤을 수 있는데 기한이 끝났다: 능력 상세에서 확인한다
     if (waiting || over) {
-      detail ??= { looks: 0, absent: 0, tab: false, top: 0 };
+      detail ??= { looks: 0, absent: 0, tab: null, first: false, turn: s.turn };
       return tap(s.buttons.detail, 'detail', '능력 상세에서 수완가 확인');
     }
     d.runLog.save(c.practice ? null : run);
@@ -376,7 +422,7 @@ export async function runLoop(d: RunnerDeps, signal?: AbortSignal): Promise<Outc
       return null;
     }
     if (!s.choices.length) return tap(s.next, `next:${s.title}`, '대화 넘기기', AFTER_TAP, SAME_NEXT);
-    const kind = shrewdEvent(s, d.table);
+    const kind = shrewdEvent(s, table);
     if (kind === 'yes' && !waiting) {
       d.log(`수완가 이벤트가 떴어요: ${s.title}`);
       waiting = true;
@@ -386,7 +432,7 @@ export async function runLoop(d: RunnerDeps, signal?: AbortSignal): Promise<Outc
       run.unsure ||= kind === 'near' || unreadable(s);
       d.runLog.save(c.practice ? null : run);
     }
-    const { index, why, learn } = await chooseEvent(s, d.table, d.data);
+    const { index, why, learn } = await chooseEvent(s, table, data);
     if (learn && !c.practice) {
       d.learn(learn);
       d.log(`이벤트 표에 더했어요: ${learn.title}`);
@@ -401,40 +447,82 @@ export async function runLoop(d: RunnerDeps, signal?: AbortSignal): Promise<Outc
   /** 표에서 못 찾은 육성마 이벤트: 제목을 잘못 읽은 수완가 이벤트일 수 있다 */
   const unreadable = (s: EventScreen) => {
     if (s.band !== 'chara') return false;
-    const row = lookup(d.table, s.title);
+    const row = lookup(table, s.title);
     return !row || row.kind === LEARNED.other;
+  };
+
+  /** 상세 화면의 이름으로 육성마를 확인하고, 다르면 편성을 고친다. bottom = 이 위에서만 읽는다 */
+  const sameTrainee = async (px: Pixels, bottom: number): Promise<Outcome | null> => {
+    for (const scale of NAME_SCALES) {
+      const who = whoIs(await d.reader.text(px, scale, [0, Math.max(0.1, bottom)]), d.cards, deck.trainee);
+      if (who === 'same') return null;
+      if (who) return change({ ...deck, trainee: who }, '능력 상세');
+    }
+    const yes = await d.confirm(
+      `화면의 육성마 이름을 읽지 못했어요. 지금 육성마가 ${nameOf(deck.trainee)}인가요? 맞으면 y, 아니면 n`,
+    );
+    clock = d.now();
+    return yes ? null : stop('육성마를 확인하지 못했어요. 육성 시작의 최종 확인 화면에서 켜 주세요');
+  };
+
+  /** 최종 확인 화면의 편성이 바뀌었으면 따라간다. TP를 쓰기 전이다 */
+  const compareDeck = async (px: Pixels): Promise<Outcome | null> => {
+    const now = await d.reader.deck(px);
+    if (!now) return null;
+    const next = followDeck(deck, deckSeen, now);
+    const known = deckSeen?.trainee?.id === now.trainee?.id;
+    deckSeen = now;
+    const changed = !!next && next.trainee !== deck.trainee;
+    // 육성마가 바뀌었거나 그림으로 확실하지 않으면 첫 턴에 이름으로 한 번 더 본다. 앞 회차와 같으면 이미 확인했다
+    if (!c.practice) verify = changed || !(now.trainee?.sure || known);
+    return next && change(next, '최종 확인 화면');
   };
 
   /** 능력 상세 창(으로 보이는 화면). 컨디션 목록에 수완가가 있는지 본다 */
   const onDetail = async (px: Pixels): Promise<Outcome | null> => {
     const look = detail!;
-    const lines = await d.reader.text(
-      px,
-      SCALES[look.looks++ % SCALES.length],
-      look.top > 0 ? [look.top, DETAIL_ROWS.end] : undefined,
-    );
-    if (lines.some((l) => saysShrewd(l.text))) {
+    look.looks++;
+    // 목록을 열기 전에는 탭을 찾고, 연 뒤에는 컨디션 이름만 읽는다
+    const names = look.tab && (await d.reader.conditions(px, look.tab, NAME_LINE_SCALES[look.looks % NAME_LINE_SCALES.length]));
+    const lines = names ? [] : await d.reader.text(px, SCALES[look.looks % SCALES.length]);
+    // 켜고 처음 볼 때는 이름부터 확인한다. 목록을 연 뒤에 다시 읽힌다
+    const has = (!look.first || look.tab) && [...(names ?? []), ...lines.map((l) => l.text)].some(saysShrewd);
+    if (has && look.first && !waiting && !(saved && continues(saved, look.turn))) {
+      // 얻고 적은 뒤에 다시 켰거나 사람이 키우던 육성이다: 회차로 세지 않는다
+      return {
+        kind: 'got',
+        message: `이미 수완가가 있는 육성이에요${ended ? '. 회차 기록의 마지막 결과를 고쳐 주세요' : ''}`,
+      };
+    }
+    if (has) {
       const text = finish('got', '능력 상세에서 확인');
       return { kind: 'got', message: `수완가를 얻었어요!\n${text}` };
     }
-    const part = look.top > 0;
-    const list =
-      conditionTab(lines) ?? (part ? (lines.find((l) => /성장률/.test(l.text))?.at ?? null) : null);
-    // 자른 자리에서 상세 화면인지 알 수 없으면 앞으로는 전체를 읽는다
-    if (part && !list) look.top = -1;
-    if (list && !look.tab) {
-      // 탭일 수 있다: 한 번 눌러 목록을 연다. 제목이면 눌러도 그대로다
-      look.tab = true;
-      if (!look.top) look.top = Math.max(0, list[1] - DETAIL_ROWS.above);
-      return tap(list, 'condition', '컨디션(상태) 열기');
+    const tab = look.tab ? null : conditionTab(lines);
+    if (tab) {
+      // 한 번 눌러 목록을 연다. 이미 열려 있으면 눌러도 그대로다
+      look.tab = tab;
+      if (look.first) {
+        const o = await sameTrainee(px, tab[1] - NAME_ABOVE);
+        if (o) return o;
+      }
+      return tap(tab, 'condition', '컨디션(상태) 열기');
     }
-    look.absent = list ? look.absent + 1 : 0;
-    if (look.absent >= ABSENT) return absent();
+    look.absent = names && !names.some(maybeShrewd) ? look.absent + 1 : 0;
+    if (look.first && look.tab && (look.absent >= ABSENT || look.looks >= DETAIL_LOOKS)) {
+      // 목록을 못 읽었어도 이어 간다: 중간부터 켠 육성은 포기하기 전에 상세를 다시 본다
+      if (look.absent < ABSENT) d.log('수완가가 벌써 있는지는 읽지 못했어요');
+      detail = null;
+      closing = 'verified';
+      return null;
+    }
+    if (!look.first && look.absent >= ABSENT) return absent();
     if (look.looks < DETAIL_LOOKS) {
       await d.sleep(LOOK_AGAIN);
       return null;
     }
-    const text = finish('check', '능력 상세에서 컨디션을 못 찾음');
+    if (look.first) return stop('능력 상세를 읽지 못했어요. 육성 시작의 최종 확인 화면에서 켜 주세요');
+    const text = finish('check', '능력 상세에서 컨디션을 못 읽음');
     return { kind: 'check', message: `수완가가 있는지 직접 확인해 주세요\n${text}` };
   };
 
@@ -447,7 +535,7 @@ export async function runLoop(d: RunnerDeps, signal?: AbortSignal): Promise<Outc
     }
     if (!c.practice && !d.runLog.trusted()) {
       const none = await d.confirm(
-        '능력 상세에서 수완가를 못 찾았어요. 화면에 수완가가 정말 없나요?',
+        '능력 상세에서 수완가를 못 찾았어요. 화면에 수완가가 정말 없나요? 없으면 y, 있으면 n',
       );
       clock = d.now();
       if (none === null) {
@@ -550,6 +638,11 @@ export async function runLoop(d: RunnerDeps, signal?: AbortSignal): Promise<Outc
     else if (s.kind === 'event') out = await onEvent(s);
     else if (s.kind === 'start') {
       if (run) return stop('육성하던 중에 시작 화면이 나왔어요');
+      if (!compared) {
+        compared = true;
+        const o = await compareDeck(px);
+        if (o) return o;
+      }
       phase = 'start';
       if (saved && !c.practice) finish('check', '끝나기 전에 다른 육성을 시작함');
       // 앞 회차는 포기했다. 여기부터 새 회차다

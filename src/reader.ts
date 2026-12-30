@@ -105,8 +105,24 @@ export interface Reader {
   deck(px: Pixels): Promise<DeckRead | null>;
   /** 화면의 모든 글자. scale을 달리하면 놓치는 글자가 다르다. rows(위, 아래 비율)를 주면 그 사이만 읽는다 */
   text(px: Pixels, scale?: number, rows?: readonly [number, number]): Promise<TextLine[]>;
+  /**
+   * 능력 상세의 '상태' 목록에 있는 컨디션 이름들. tab = '상태' 탭의 자리.
+   * 목록이 안 열렸거나 이름 하나라도 못 읽었거나 목록이 더 이어지면 null: 없다고 말할 수 없다
+   */
+  conditions(px: Pixels, tab: Point, scale?: number): Promise<string[] | null>;
   dispose(): Promise<void>;
 }
+
+/**
+ * 컨디션 목록의 자리(화면 가운데와 '상태' 탭에서 잰 거리, 열 폭 단위. 태블릿 실측).
+ * 이름은 주황 칸 위쪽의 흰 글씨라 화면째 읽으면 잘 놓친다. 칸을 색으로 찾아 이름 줄만 읽는다
+ */
+const LIST = { from: 0.052, to: 0.65, probe: 0.4, left: -0.44, width: 0.6, gap: 0.012, card: 0.09, name: [0.008, 0.062], tab: -0.15 } as const;
+type Rgb = readonly [number, number, number];
+const isOrange = ([r, g, b]: Rgb) => r > 225 && g > 110 && g < 185 && b < 125;
+const isTabGreen = ([r, g, b]: Rgb) => g > 150 && g - r > 40 && g - b > 90;
+/** 목록의 바탕: 밝은 회색 */
+const isEmpty = ([r, g, b]: Rgb) => Math.min(r, g, b) > 215 && Math.max(r, g, b) - Math.min(r, g, b) < 14;
 
 const require = createRequire(import.meta.url);
 
@@ -476,6 +492,39 @@ export function createReader(): Reader {
           (y + (l.bbox.y0 + l.bbox.y1) / 2 / scale) / px.height,
         ],
       }));
+    },
+    async conditions(px, tab, scale = 2) {
+      const unit = Math.min(px.width, (px.height * 9) / 16);
+      const mid = px.width / 2;
+      const [tx, ty] = [tab[0] * px.width, tab[1] * px.height];
+      const color = (x: number, y: number): Rgb => {
+        const i = (Math.round(y) * px.width + Math.round(x)) * 4;
+        return [px.data[i] ?? 0, px.data[i + 1] ?? 0, px.data[i + 2] ?? 0];
+      };
+      if (!isTabGreen(color(tx + LIST.tab * unit, ty))) return null;
+      const [from, to] = [Math.round(ty + LIST.from * unit), Math.round(ty + LIST.to * unit)];
+      const x = mid + LIST.probe * unit;
+      // 이름과 설명 사이의 가는 줄은 이어 붙인다
+      const cards: { y: number; end: number }[] = [];
+      for (let y = from; y <= to; y++) {
+        if (!isOrange(color(x, y))) continue;
+        const last = cards.at(-1);
+        if (last && y - last.end <= LIST.gap * unit) last.end = y;
+        else cards.push({ y, end: y });
+      }
+      // 끝까지 차 있으면 아래에 더 있을 수 있다. 처음이 비지 않았는데 칸이 아니면 다른 창이다
+      if (!isEmpty(color(x, to)) || !isEmpty(color(x, from))) return null;
+      const names: string[] = [];
+      for (const { y, end } of cards) {
+        if (end - y < LIST.card * unit) return null;
+        const [a, b] = LIST.name;
+        const img = crop(px, { x: mid + LIST.left * unit, y: y + a * unit, width: LIST.width * unit, height: (b - a) * unit });
+        const [w, h] = [Math.round(img.width * scale), Math.round(img.height * scale)];
+        const { text } = await line(binarizeWhitish(resizeRgba(img, w, h)));
+        if (!/[가-힣].*[가-힣]/.test(text)) return null;
+        names.push(text);
+      }
+      return names;
     },
     dispose: () => ocr.dispose(),
   };
