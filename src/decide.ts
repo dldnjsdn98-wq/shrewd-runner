@@ -13,7 +13,7 @@ import type { UmaData } from './uma-data.ts';
 
 export const STATS = ['스피드', '스태미나', '파워', '근성', '지능'] as const;
 
-export type MenuRead = Pick<MenuScreen, 'gains' | 'failRate' | 'partners'>;
+export type MenuRead = Pick<MenuScreen, 'gains' | 'failRate' | 'partners' | 'extras'>;
 
 /**
  * 우정도 80 미만인 서포트 수. 게이지는 80부터 주황이다: 길이는 어긋날 수 있어 색으로 본다.
@@ -41,6 +41,39 @@ export function chooseTraining(
       keys: [toBond(m), -m.failRate!, m.gains.reduce<number>((n, g) => n + (g ?? 0), 0)],
     }))
     .sort((a, b) => b.keys.map((k, j) => k - a.keys[j]!).find((d) => d) ?? a.i - b.i);
+  return rank[0]?.i ?? null;
+}
+
+/** 우정도 80 이상인 서포트 수 */
+export const bondedCount = (menus: Iterable<MenuRead>): number =>
+  [...menus]
+    .flatMap((m) => m.partners ?? [])
+    .filter((p) => p.band === 'orange' || p.band === 'max').length;
+
+const TYPES = ['speed', 'stamina', 'power', 'guts', 'wit'] as const;
+/** 우정 트레이닝이 되는 서포트 수: 우정도 80부터, 제 훈련에 있을 때. 무지개 테두리는 깜빡여서 게이지로 본다 */
+export const friendships = (m: MenuRead, stat: number): number =>
+  (m.partners ?? []).filter(
+    (p) => p.type === TYPES[stat] && (p.band === 'orange' || p.band === 'max'),
+  ).length;
+
+/**
+ * 우정 트레이닝 고르기: 우정 2명 이상이거나, 우정 1명에 다른 사람이 others명 이상(덱에 없어도 센다).
+ * 우정이 많은 것 → 사람이 많은 것 → 상승량이 큰 것. 없으면 null
+ */
+export function chooseFriendship(
+  menus: ReadonlyMap<number, MenuRead>,
+  maxFail: number,
+  others: number,
+): number | null {
+  const rank = [...menus]
+    .filter(([, m]) => m.failRate !== null && m.failRate <= maxFail)
+    .map(([i, m]) => {
+      const people = (m.partners?.length ?? 0) + m.extras;
+      return { i, people, friends: friendships(m, i), gain: m.gains.reduce<number>((n, g) => n + (g ?? 0), 0) };
+    })
+    .filter((x) => x.friends >= 2 || (x.friends === 1 && x.people - 1 >= others))
+    .sort((a, b) => b.friends - a.friends || b.people - a.people || b.gain - a.gain || a.i - b.i);
   return rank[0]?.i ?? null;
 }
 

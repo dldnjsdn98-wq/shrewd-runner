@@ -3,6 +3,7 @@
   "serial": null,
   "practice": true,
   "maxRuns": 10,
+  "maxClocks": 0,
   "lastTurn": 24,
   "restBelow": 50,
   "maxFailRate": 10,

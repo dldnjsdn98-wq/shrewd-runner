@@ -51,7 +51,7 @@ export interface MainScreen {
   energy: number | null;
   /** 레이스만 할 수 있는 날 */
   raceDay: boolean;
-  buttons: { rest: Point | null; training: Point | null; race: Point; menu: Point; detail: Point };
+  buttons: { rest: Point | null; training: Point | null; race: Point; menu: Point; detail: Point; outing: Point | null };
 }
 export interface MenuScreen {
   kind: 'menu';
@@ -60,6 +60,8 @@ export interface MenuScreen {
   gains: (number | null)[];
   failRate: number | null;
   partners: TrainingPartner[] | null;
+  /** 우정 게이지가 없는 얼굴(덱에 없는 우마무스메) 수. 게이지가 달린 얼굴 아래에 이어진다 */
+  extras: number;
   /** 스피드·스태미나·파워·근성·지능 */
   buttons: Point[];
   back: Point;
@@ -101,8 +103,8 @@ export interface Reader {
   read(px: Pixels, o?: ReadOptions): Promise<Screen>;
   /** 육성 시작 확인 화면의 육성마와 서포트. 그 화면이 아니면 null */
   deck(px: Pixels): Promise<DeckRead | null>;
-  /** 화면의 모든 글자. scale을 달리하면 놓치는 글자가 다르다 */
-  text(px: Pixels, scale?: number): Promise<TextLine[]>;
+  /** 화면의 모든 글자. scale을 달리하면 놓치는 글자가 다르다. rows(위, 아래 비율)를 주면 그 사이만 읽는다 */
+  text(px: Pixels, scale?: number, rows?: readonly [number, number]): Promise<TextLine[]>;
   dispose(): Promise<void>;
 }
 
@@ -161,6 +163,29 @@ const BANDS = {
   chara: [247, 117, 164],
   scenario: [115, 209, 27],
 } as const;
+
+/** 훈련 화면 오른쪽의 얼굴 칸(@uma/capture의 training-partners와 같은 자리)과 교복 리본이 있는 아래쪽 */
+const FACE = { right: 0.1075, top: 0.333, pitch: 0.1595, max: 5 };
+const BOW = { half: 0.03, from: 0.04, to: 0.062, min: 0.02 };
+/** 게이지 없는 얼굴은 모두 교복이라 보라색 리본으로 센다. 기록 34장에서 있으면 0.046 이상, 없으면 0 */
+function countExtras(px: Pixels, { area }: FrameInfo, from: number): number {
+  const unit = Math.min(area.width, (area.height * 9) / 16);
+  const cx = area.x + area.width - FACE.right * unit;
+  let k = from;
+  for (; k < FACE.max; k++) {
+    const cy = area.y + (FACE.top + k * FACE.pitch) * unit;
+    let [hit, all] = [0, 0];
+    for (let y = Math.round(cy + BOW.from * unit); y <= cy + BOW.to * unit; y++)
+      for (let x = Math.round(cx - BOW.half * unit); x <= cx + BOW.half * unit; x++) {
+        const i = (y * px.width + x) * 4;
+        const [r, g, b] = [px.data[i]!, px.data[i + 1]!, px.data[i + 2]!];
+        all++;
+        if (b > 70 && b < 200 && b - g > 25 && b - r > 15 && r < 150 && r >= g - 4) hit++;
+      }
+    if (hit / all < BOW.min) break;
+  }
+  return k - from;
+}
 
 const crop = (img: RgbaImage, r: Rect): RgbaImage => {
   const x = Math.max(0, Math.round(r.x));
@@ -273,8 +298,17 @@ export function createReader(): Reader {
     const low = Math.min(area.y + area.height, c1.y + c1.height + 3 * step);
     const window: Rect = { x: left + unit * 0.03, y: top, width: unit * 0.94, height: low - top };
     const rows = findLightBands(crop(px, window), {
-      minHeight: Math.max(3, Math.round(c0.height * 0.6)),
+      minHeight: Math.max(3, Math.round(c0.height * 0.3)),
     })
+      // 단추 안의 그림이 띠를 가를 수 있다(터커 씨의 포상!의 Pt: 3px). 단추 사이는 이보다 훨씬 넓다
+      .reduce<{ y: number; height: number }[]>((all, b) => {
+        const prev = all.at(-1);
+        if (prev && b.y - (prev.y + prev.height) <= c0.height * 0.15)
+          prev.height = b.y + b.height - prev.y;
+        else all.push({ y: b.y, height: b.height });
+        return all;
+      }, [])
+      .filter((b) => b.height >= c0.height * 0.6)
       .filter((b) => b.height <= c0.height * 2.2)
       .slice(0, 5)
       .map((b): Rect => ({ x: c0.x, y: window.y + b.y, width: c0.width, height: b.height }));
@@ -325,14 +359,33 @@ export function createReader(): Reader {
       const hud = trainingHudRecognizer();
       const frame: AnalyzedFrame = { index: index++, at: index * 500, info, kindChanged: true };
       const read = (await hud.recognize(frame, ctx)).find((e) => e.type === 'training-hud');
-      const dateText = read?.dateText ?? null;
+      const turnOf = (text: string | null) =>
+        race && isBeforeDebut(text)
+          ? DEBUT_TURN
+          : (parseTrainingDate(text, null, read?.turnsLeft)?.turn ?? null);
+      let dateText = read?.dateText ?? null;
+      const slot = info.layout?.regions?.['date'];
+      // 배경에 따라 띠의 테두리가 까만 줄로 남아 글자를 통째로 놓친다. 크기를 바꾸면 읽힌다(2026-12 실측)
+      if (turnOf(dateText) === null && slot) {
+        const [x, y, w, h] = slot;
+        const { area } = info;
+        const img = crop(px, {
+          x: area.x + x * area.width,
+          y: area.y + y * area.height,
+          width: w * area.width,
+          height: h * area.height,
+        });
+        for (const scale of [2, 3]) {
+          const { text } = await line(binarizeForOcr(img, img.height * scale));
+          if (turnOf(text) === null) continue;
+          dateText = text;
+          break;
+        }
+      }
       return {
         kind: 'main',
         dateText,
-        turn:
-          race && isBeforeDebut(dateText)
-            ? DEBUT_TURN
-            : (parseTrainingDate(dateText, null, read?.turnsLeft)?.turn ?? null),
+        turn: turnOf(dateText),
         energy: read?.energy ?? null,
         raceDay: race,
         buttons: {
@@ -341,6 +394,7 @@ export function createReader(): Reader {
           race: race ? col.at(0.5, 0.28) : col.at(0.844, 0.21),
           menu: col.at(0.951, 0.066),
           detail: col.at(0.896, race ? 0.617 : 0.706),
+          outing: normal ? col.at(0.386, 0.21) : null,
         },
       };
     }
@@ -369,6 +423,7 @@ export function createReader(): Reader {
       gains: last.gains,
       failRate: last.failRate,
       partners: last.partners ?? null,
+      extras: countExtras(px, info, last.partners?.length ?? 0),
       buttons,
       back: col.at(0.06, 0.068),
     };
@@ -409,12 +464,17 @@ export function createReader(): Reader {
         matcher.dispose();
       }
     },
-    async text(px, scale = 1) {
-      const [w, h] = [Math.round(px.width * scale), Math.round(px.height * scale)];
-      const { lines } = await ocr.recognize(scale === 1 ? px : resizeRgba(px, w, h), { psm: 11 });
+    async text(px, scale = 1, [from, to] = [0, 1]) {
+      const y = Math.round(from * px.height);
+      const img = crop(px, { x: 0, y, width: px.width, height: to * px.height - y });
+      const [w, h] = [Math.round(img.width * scale), Math.round(img.height * scale)];
+      const { lines } = await ocr.recognize(scale === 1 ? img : resizeRgba(img, w, h), { psm: 11 });
       return lines.map((l) => ({
         text: clean(l.text),
-        at: [(l.bbox.x0 + l.bbox.x1) / 2 / w, (l.bbox.y0 + l.bbox.y1) / 2 / h],
+        at: [
+          (l.bbox.x0 + l.bbox.x1) / 2 / w,
+          (y + (l.bbox.y0 + l.bbox.y1) / 2 / scale) / px.height,
+        ],
       }));
     },
     dispose: () => ocr.dispose(),

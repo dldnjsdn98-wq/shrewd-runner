@@ -1,6 +1,8 @@
 /** 기기: 화면을 찍고 누른다. PC판은 이 인터페이스만 새로 만들면 된다 */
 import { execFile } from 'node:child_process';
-import sharp from 'sharp';
+import { promisify } from 'node:util';
+import { gunzip } from 'node:zlib';
+import sharp, { type Raw } from 'sharp';
 
 export interface Pixels {
   width: number;
@@ -22,11 +24,14 @@ export interface Device {
 /** 인식기가 보정된 크기: 짧은 변 720 */
 const SHORT_SIDE = 720;
 
-export async function decode(image: Buffer): Promise<Pixels & { full: readonly [number, number] }> {
+type Shot = Pixels & { full: readonly [number, number] };
+export async function decode(image: Buffer): Promise<Shot> {
   const meta = await sharp(image).metadata();
-  const [w, h] = [meta.width, meta.height];
+  return shrink(image, meta.width, meta.height);
+}
+async function shrink(image: Buffer, w: number, h: number, raw?: Raw): Promise<Shot> {
   const k = Math.min(1, SHORT_SIDE / Math.min(w, h));
-  const { data, info } = await sharp(image)
+  const { data, info } = await sharp(image, raw && { raw })
     .resize(Math.round(w * k), Math.round(h * k), { fit: 'fill' })
     .ensureAlpha()
     .raw()
@@ -36,6 +41,37 @@ export async function decode(image: Buffer): Promise<Pixels & { full: readonly [
     height: info.height,
     data: new Uint8ClampedArray(data.buffer, data.byteOffset, data.length),
     full: [w, h],
+  };
+}
+
+const unzip = promisify(gunzip);
+const RGBA = 1;
+/** 기기가 압축해 보낸 원본(폭, 높이, 형식, ... 뒤에 픽셀). 모르는 모양이면 null */
+async function decodeRaw(zipped: Buffer): Promise<Shot | null> {
+  const all = await unzip(zipped).catch(() => null);
+  if (!all || all.length < 16) return null;
+  const [w, h] = [all.readUInt32LE(0), all.readUInt32LE(4)];
+  // 머리는 안드로이드 버전에 따라 12나 16바이트다
+  const head = all.length - w * h * 4;
+  if (!w || !h || all.readUInt32LE(8) !== RGBA || (head !== 12 && head !== 16)) return null;
+  return shrink(all.subarray(head), w, h, { width: w, height: h, channels: 4 });
+}
+
+/** 원본이 이만큼 이상하게 오면 이 기기에서는 PNG로만 찍는다 */
+const RAW_MISSES = 3;
+/** 화면 찍기. 기기에서 PNG로 만드는 것보다 원본을 약하게 압축해 받는 것이 두 배쯤 빠르고 그림은 같다(태블릿 실측 1.26초 → 0.65초) */
+export function screenshot(adb: (...args: string[]) => Promise<Buffer>): () => Promise<Shot> {
+  let misses = 0;
+  return async () => {
+    if (misses < RAW_MISSES) {
+      const shot = await decodeRaw(await adb('exec-out', 'screencap | gzip -1'));
+      if (shot) {
+        misses = 0;
+        return shot;
+      }
+      misses++;
+    }
+    return decode(await adb('exec-out', 'screencap', '-p'));
   };
 }
 
@@ -57,10 +93,11 @@ export const shellQuote = (s: string) => `'${s.replaceAll("'", `'\\''`)}'`;
 
 export function adbDevice(o: { adb: string; serial: string | null }): Device {
   const adb = (...args: string[]) => run(o.adb, [...(o.serial ? ['-s', o.serial] : []), ...args]);
+  const take = screenshot(adb);
   let size: readonly [number, number] | null = null;
   return {
     async capture() {
-      const { full, ...pixels } = await decode(await adb('exec-out', 'screencap', '-p'));
+      const { full, ...pixels } = await take();
       size = full;
       return pixels;
     },

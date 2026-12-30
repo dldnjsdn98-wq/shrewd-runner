@@ -34,6 +34,11 @@ describe('화면', () => {
     expect(Math.abs((s.kind === 'main' ? s.energy! : -99) - energy)).toBeLessThanOrEqual(3);
   });
 
+  it('시기 띠의 테두리가 줄로 남는 배경에서도 턴을 읽는다', async () => {
+    const shot = fs.readFileSync(path.join(import.meta.dirname, 'fixtures/시기테두리.png'));
+    expect(await reader.read(await decode(shot))).toMatchObject({ kind: 'main', turn: 5, energy: 35 });
+  });
+
   it('훈련 다섯을 읽고 우정도 80 미만이 많은 것을 고른다', async () => {
     const menus = new Map<number, MenuScreen>();
     for (const n of ['speed', 'stamina', 'power', 'guts', 'wit']) {
@@ -44,6 +49,13 @@ describe('화면', () => {
     const best = chooseTraining(menus, 10)!;
     const most = Math.max(...[...menus.values()].map(toBond));
     expect(toBond(menus.get(best)!)).toBe(most);
+  });
+
+  it('단추 안의 그림이 띠를 갈라도 선택지로 읽는다', async () => {
+    const shot = fs.readFileSync(path.join(import.meta.dirname, 'fixtures/선택지그림.png'));
+    const s = (await reader.read(await decode(shot))) as EventScreen;
+    expect(s).toMatchObject({ kind: 'event', band: 'scenario' });
+    expect(s.choices.map(([, y]) => Math.round(y * 100))).toEqual([56, 65]);
   });
 
   it('이벤트의 종류와 선택지 자리', async () => {
@@ -207,8 +219,19 @@ describe('편성', () => {
 });
 
 it('창의 글자를 자리와 함께 읽는다', async () => {
-  const lines = await reader.text(await px(tablet('learn143_confirm')));
+  const shot = await px(tablet('learn143_confirm'));
+  const lines = await reader.text(shot);
   const hit = lines.find((l) => l.text.includes('투쟁심'))!;
   expect(hit.at[1]).toBeGreaterThan(0.2);
   expect(hit.at[1]).toBeLessThan(0.4);
 });
+
+it('상세 화면의 아래쪽만 읽어도 글자와 자리가 전체를 읽을 때와 같다', async () => {
+  const shot = await decode(fs.readFileSync(path.join(import.meta.dirname, 'fixtures/상세없음.png')));
+  const [all, part] = [await reader.text(shot), await reader.text(shot, 1, [0.41, 0.88])];
+  for (const word of [/성장률/, /특별히/]) {
+    const [a, b] = [all, part].map((x) => x.find((l) => word.test(l.text)));
+    expect(b, String(word)).toBeDefined();
+    expect(Math.abs(a!.at[1] - b!.at[1])).toBeLessThan(0.01);
+  }
+}, 30_000);

@@ -2,12 +2,14 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { createInterface } from 'node:readline/promises';
 import sharp from 'sharp';
-import { loadConfig } from './config.ts';
+import { chooseLimits, loadConfig } from './config.ts';
 import { givesShrewd } from './choices.ts';
 import { label, resolveDeck, search, type Deck } from './deck.ts';
 import { adbDevice } from './device.ts';
 import { addRow, parseTable, writeTable } from './event-table.ts';
 import { notifyPc } from './notify.ts';
+import { loadIsland } from './island.ts';
+import { raceFits } from './race.ts';
 import { createReader } from './reader.ts';
 import { loadRecipes } from './recipes.ts';
 import { fileRunLog } from './run-log.ts';
@@ -107,8 +109,12 @@ async function run() {
   const ask = input && ((q: string) => input.question(q, { signal: abort.signal }));
   const tell = (title: string, body: string) =>
     Promise.all([notifyPc(title, body, config.notifyUrl), device.notify(title, body)]);
-  const log = (line: string) =>
-    console.log(`${new Date().toLocaleTimeString('ko-KR', { hour12: false })}  ${line}`);
+  const runLog = fileRunLog(at('logs'));
+  const log = (line: string) => {
+    const text = `${new Date().toLocaleTimeString('ko-KR', { hour12: false })}  ${line}`;
+    console.log(text);
+    if (!config.practice) runLog.note(text);
+  };
 
   let title = '수완가 노리기';
   let message: string;
@@ -123,13 +129,16 @@ async function run() {
     const table = eventTable(deck, data);
     if (!table.rows.some((r) => r.shrewd))
       throw new Error('이 육성마는 수완가 이벤트가 없어요. 다른 육성마로 켜 주세요');
-    log(config.practice ? '연습: 게임을 누르지 않아요' : '시작해요. 멈추려면 Ctrl+C');
+    const limits = ask && !config.practice ? await chooseLimits(ask, config) : config;
+    log(config.practice ? '연습: 게임을 누르지 않아요' : `시작해요(최대 ${limits.maxRuns}회차, 알람 시계는 회차마다 ${limits.maxClocks}개까지). 멈추려면 Ctrl+C`);
     const out = await runLoop(
       {
-        config,
+        config: limits,
         device,
         reader,
         recipes: await loadRecipes(SCREENS),
+        island: await loadIsland(SCREENS),
+        raceFits,
         table,
         data,
         learn(row) {
@@ -145,7 +154,7 @@ async function run() {
             if (a === 'y' || a === 'n') return a === 'y';
           }
         },
-        runLog: fileRunLog(at('logs')),
+        runLog,
         log,
         sleep: (ms) => new Promise((r) => setTimeout(r, ms)),
         now: Date.now,
