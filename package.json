@@ -1,0 +1,36 @@
+{
+  "name": "shrewd-runner",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "engines": {
+    "node": ">=22"
+  },
+  "scripts": {
+    "check": "tsx src/cli.ts check",
+    "card": "tsx src/cli.ts card",
+    "events": "tsx src/cli.ts events",
+    "shot": "tsx src/cli.ts shot",
+    "start": "tsx src/cli.ts run",
+    "test": "vitest run",
+    "typecheck": "tsc -p tsconfig.json"
+  },
+  "dependencies": {
+    "@techstark/opencv-js": "5.0.0-release.1",
+    "@tesseract.js-data/eng": "1.0.0",
+    "@tesseract.js-data/kor": "1.0.0",
+    "@uma/capture": "workspace:*",
+    "@uma/domain": "workspace:*",
+    "@uma/schema": "workspace:*",
+    "@uma/vision": "workspace:*",
+    "sharp": "0.34.4",
+    "tesseract.js": "7.0.0",
+    "tsx": "^4.20.6"
+  },
+  "devDependencies": {
+    "@types/node": "^22.20.7",
+    "typescript": "~6.0.3",
+    "vitest": "^5.1.2"
+  },
+  "packageManager": "pnpm@10.28.0"
+}

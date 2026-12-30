@@ -1,0 +1,7 @@
+packages:
+  - vendor/uma/packages/*
+
+ignoredBuiltDependencies:
+  - esbuild
+  - sharp
+  - tesseract.js

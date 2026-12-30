@@ -1,0 +1,10 @@
+{
+  "adb": "adb",
+  "serial": null,
+  "practice": true,
+  "maxRuns": 10,
+  "lastTurn": 24,
+  "restBelow": 50,
+  "maxFailRate": 10,
+  "notifyUrl": null
+}
